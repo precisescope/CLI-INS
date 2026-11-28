@@ -42,8 +42,8 @@ Install the dependencies:
 ```
 pkg update
 pkg install git clang ncurses android-tools
-Give Termux storage access:
 ```
+give termux storage access
 ```
 termux-setup-storage
 ```
@@ -66,7 +66,7 @@ Requirements
 - Wireless debugging enabled
 - ADB (android-tools)
 - ncurses
-- Git and Clang for compiling and updating
+- Git and Clang for compiling and updating(maybe)
 
 Things to know
 
