@@ -1,11 +1,11 @@
 # CLI-INS
 
 cli based apk installer for android :p
-It's just a really, really convenient way to install APKs through ADB without dealing with package manager crashing unexpectedly
+basically a convinient apk installer for phones that has package manager blocked or crashing unexpectedly or just remotely installing a apk :P
 
 Here's some pros and cons of it ;)
 
-Pros (⁻u⁻)
+Pros  (˶ˆᗜˆ˵) 
 
 - gud
 - fast as hell
@@ -18,7 +18,7 @@ Pros (⁻u⁻)
 - custom themes
 - made on Earth by an actual human
 
-Cons (⁻n⁻)
+Cons  ( ꩜ ᯅ ꩜;)⁭ ⁭
 
 - vibecoders might not understand most of what's happening
 - might be a horror story for people LARPing as power users
