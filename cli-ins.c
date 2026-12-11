@@ -8,11 +8,14 @@
 #include <fcntl.h>
 #include <locale.h>
 #include <ncurses.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -65,6 +68,33 @@ static int adb_usable;
 static char adb_problem[300];
 static char adb_output[OUTPUT_SIZE];
 static int phonebook_skipped;
+
+/* Set by the SIGINT/SIGTERM handler instead of dying mid-operation: the
+   blocking loops poll this flag so Ctrl-C cancels cleanly (and endwin()
+   still runs on exit) rather than killing the app with the terminal
+   left in cbreak/noecho mode. */
+static volatile sig_atomic_t g_interrupted;
+
+static void handle_interrupt_signal(int sig)
+{
+    (void)sig;
+    g_interrupted = 1;
+}
+
+/* ncurses reads the fd directly, so getch() returning ERR on EOF does
+   not set feof(stdin). Count consecutive ERRs instead: a long streak
+   with no successful keypress means the input is gone. */
+static int getch_err_streak;
+
+static int input_gave_up(void)
+{
+    if (++getch_err_streak > 50) {
+        getch_err_streak = 0;
+        return 1;
+    }
+    napms(10);
+    return 0;
+}
 
 typedef struct {
     char name[32];
@@ -181,6 +211,8 @@ static int atomic_write(const char *path, const char *data, size_t length)
             if (errno == EINTR)
                 continue;
             ok = 0;
+        } else if (n == 0) {
+            ok = 0; /* no progress: do not spin forever */
         } else {
             written += (size_t)n;
         }
@@ -194,6 +226,33 @@ static int atomic_write(const char *path, const char *data, size_t length)
 
     if (ok && rename(temporary, path) != 0)
         ok = 0;
+
+    if (ok) {
+        /* Best effort: fsync the containing directory so the rename
+           itself is durable, not just the file contents. */
+        char parent[PATH_SIZE];
+        const char *slash = strrchr(path, '/');
+        int dfd;
+
+        if (!slash)
+            snprintf(parent, sizeof(parent), ".");
+        else if (slash == path)
+            snprintf(parent, sizeof(parent), "/");
+        else {
+            size_t plen = (size_t)(slash - path);
+
+            if (plen >= sizeof(parent))
+                plen = sizeof(parent) - 1;
+            memcpy(parent, path, plen);
+            parent[plen] = '\0';
+        }
+
+        dfd = open(parent, O_RDONLY);
+        if (dfd >= 0) {
+            (void)fsync(dfd);
+            close(dfd);
+        }
+    }
 
     if (!ok)
         unlink(temporary);
@@ -240,6 +299,12 @@ static void apply_and_save_theme(const Theme *t)
 
 static int valid_color(int c)
 {
+    return c >= 0 && c <= 7;
+}
+
+/* -1 (default terminal background) is only meaningful for backgrounds. */
+static int valid_bg_color(int c)
+{
     return c >= -1 && c <= 7;
 }
 
@@ -259,9 +324,9 @@ static void load_theme(void)
         if (fgets(line, sizeof(line), fp) &&
             sscanf(line, "%d %d %d %d %d %d %d",
                    &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6]) == 7 &&
-            valid_color(v[0]) && valid_color(v[1]) && valid_color(v[2]) &&
-            valid_color(v[3]) && valid_color(v[4]) && valid_color(v[5]) &&
-            valid_color(v[6])) {
+            valid_color(v[0]) && valid_bg_color(v[1]) && valid_color(v[2]) &&
+            valid_color(v[3]) && valid_bg_color(v[4]) && valid_color(v[5]) &&
+            valid_bg_color(v[6])) {
             t.fg = (short)v[0];
             t.bg = (short)v[1];
             t.accent = (short)v[2];
@@ -672,7 +737,8 @@ static void centered(int y, const char *text, int pair)
         x = 0;
 
     color_on(pair);
-    mvaddnstr(y, x, text, cols - x);
+    if (cols - x > 0)
+        mvaddnstr(y, x, text, cols - x);
     color_off(pair);
 }
 
@@ -766,6 +832,102 @@ static void pause_message(const char *message)
 
     refresh();
     (void)getch();
+    if (g_interrupted)
+        g_interrupted = 0;
+}
+
+typedef struct {
+    size_t off;
+    size_t len;
+} WrapSeg;
+
+/* Greedy word wrap: split msg into segments of at most width chars,
+   breaking at the last space/newline in each window (hard break for
+   longer words). Segments point into msg; caller frees *segs_out. */
+static int wrap_segments(const char *msg, int width, WrapSeg **segs_out,
+                         int *count_out)
+{
+    WrapSeg *segs = NULL;
+    int count = 0;
+    int cap = 0;
+    size_t total = strlen(msg);
+    size_t pos = 0;
+
+    *segs_out = NULL;
+    *count_out = 0;
+
+    if (width < 1)
+        width = 1;
+
+    while (pos < total) {
+        size_t remaining;
+        size_t take;
+        size_t seglen;
+        size_t i;
+
+        while (pos < total && (msg[pos] == ' ' || msg[pos] == '\t' ||
+                               msg[pos] == '\n' || msg[pos] == '\r'))
+            pos++;
+        if (pos >= total)
+            break;
+
+        remaining = total - pos;
+
+        /* A newline inside the window is always a break point. */
+        take = 0;
+        for (i = 0; i < remaining && i < (size_t)width; i++) {
+            if (msg[pos + i] == '\n') {
+                take = i;
+                break;
+            }
+        }
+
+        if (take == 0 && remaining <= (size_t)width) {
+            take = remaining;
+        } else if (take == 0) {
+            size_t cand = (size_t)width;
+            int have = 0;
+
+            for (i = 0; i < (size_t)width; i++) {
+                if (msg[pos + i] == ' ' || msg[pos + i] == '\t') {
+                    cand = i;
+                    have = 1;
+                }
+            }
+            take = have ? cand : (size_t)width;
+            if (take == 0)
+                take = (size_t)width;
+        }
+
+        seglen = take;
+        while (seglen > 0 && (msg[pos + seglen - 1] == ' ' ||
+                              msg[pos + seglen - 1] == '\t' ||
+                              msg[pos + seglen - 1] == '\r'))
+            seglen--;
+
+        if (seglen > 0) {
+            if (count == cap) {
+                WrapSeg *grown;
+
+                cap = cap ? cap * 2 : 16;
+                grown = realloc(segs, (size_t)cap * sizeof(*grown));
+                if (!grown) {
+                    free(segs);
+                    return -1;
+                }
+                segs = grown;
+            }
+            segs[count].off = pos;
+            segs[count].len = seglen;
+            count++;
+        }
+
+        pos += take;
+    }
+
+    *segs_out = segs;
+    *count_out = count;
+    return 0;
 }
 
 static void message_page(const char *title, const char *message)
@@ -775,10 +937,61 @@ static void message_page(const char *title, const char *message)
     int rows, cols;
 
     getmaxyx(stdscr, rows, cols);
-    (void)cols;
 
-    if (rows > 8)
-        centered(rows / 2, message, CP_ACCENT);
+    int width = cols - 4;
+    WrapSeg *segs = NULL;
+    int nseg = 0;
+
+    if (width < 8)
+        width = 8;
+
+    if (wrap_segments(message, width, &segs, &nseg) != 0 || nseg == 0) {
+        free(segs);
+        if (rows > 8)
+            centered(rows / 2, message, CP_ACCENT);
+    } else {
+        /* Lines must fit between the subtitle (row 6) and the footer. */
+        int max_lines = rows - 12;
+        int shown = nseg < max_lines ? nseg : max_lines;
+        char *linebuf;
+        int y;
+        int i;
+
+        if (shown < 1)
+            shown = 1;
+        if (shown > nseg)
+            shown = nseg;
+
+        y = rows / 2 - shown / 2;
+        if (y < 8)
+            y = 8;
+        if (y + shown - 1 > rows - 5)
+            y = rows - 5 - shown + 1;
+        if (y < 0)
+            y = 0;
+
+        linebuf = malloc((size_t)width + 1);
+        if (linebuf) {
+            for (i = 0; i < shown; i++) {
+                size_t len = segs[i].len;
+
+                if (len > (size_t)width)
+                    len = (size_t)width;
+                memcpy(linebuf, message + segs[i].off, len);
+                linebuf[len] = '\0';
+
+                if (i == shown - 1 && nseg > shown && len >= 3) {
+                    linebuf[len - 3] = '.';
+                    linebuf[len - 2] = '.';
+                    linebuf[len - 1] = '.';
+                }
+
+                centered(y + i, linebuf, CP_ACCENT);
+            }
+            free(linebuf);
+        }
+        free(segs);
+    }
 
     footer();
     refresh();
@@ -787,18 +1000,49 @@ static void message_page(const char *title, const char *message)
 
 
 
+/* UTF-8 helpers: getch() returns one byte at a time for multibyte
+   characters, so assemble a character before accepting it. Incomplete
+   or invalid sequences are dropped rather than stored half-formed. */
+static int utf8_seq_len(unsigned char c)
+{
+    if (c >= 0xC2 && c <= 0xDF)
+        return 2;
+    if (c >= 0xE0 && c <= 0xEF)
+        return 3;
+    if (c >= 0xF0 && c <= 0xF4)
+        return 4;
+    return 0; /* continuation byte, 0xC0/0xC1, or 0xF5+ */
+}
+
+static int utf8_cp_valid(unsigned int cp, int len)
+{
+    unsigned int min = (len == 2) ? 0x80u : (len == 3) ? 0x800u : 0x10000u;
+
+    if (cp < min || cp > 0x10FFFFu)
+        return 0;
+    if (cp >= 0xD800u && cp <= 0xDFFFu)
+        return 0; /* surrogate half */
+    return 1;
+}
+
 /* Shared text entry. Enter accepts once min_len characters are typed,
    Backspace deletes, and Escape cancels: it returns 0 and clears the buffer.
-   Secret entry shows '*' per character and accepts digits only. */
+   Secret entry shows '*' per character and accepts digits only.
+   The field scrolls horizontally: there is no length cap tied to the
+   terminal width, only to the caller's buffer. */
 static int read_input(const char *title, const char *label, char *buffer,
                       size_t size, int secret, size_t min_len, size_t max_len)
 {
     size_t used = 0;
-
-    buffer[0] = '\0';
+    unsigned char pending[4];
+    int pending_len = 0;
+    int utf8_need = 0;
+    unsigned int utf8_cp = 0;
 
     if (size < 2)
         return 0;
+
+    buffer[0] = '\0';
 
     if (max_len > size - 1)
         max_len = size - 1;
@@ -823,22 +1067,44 @@ static int read_input(const char *title, const char *label, char *buffer,
         }
 
         if (rows > 10 && field_width > 0) {
+            size_t visible = used < (size_t)field_width
+                                 ? used
+                                 : (size_t)field_width;
+            size_t start = used - visible;
+
             color_on(CP_INPUT);
             mvaddstr(10, 4, "> ");
             color_off(CP_INPUT);
 
             if (secret) {
-                for (size_t i = 0; i < used && (int)i < field_width; i++)
+                for (size_t i = 0; i < visible; i++)
                     mvaddch(10, 6 + (int)i, '*');
             } else {
-                mvaddnstr(10, 6, buffer, field_width);
+                mvaddnstr(10, 6, buffer + start, (int)visible);
             }
 
-            move(10, 6 + (int)(used < (size_t)field_width ? used : (size_t)field_width));
+            move(10, 6 + (int)visible);
         }
 
         refresh();
         ch = getch();
+
+        if (g_interrupted) {
+            g_interrupted = 0;
+            secure_wipe(buffer, size);
+            curs_set(0);
+            return 0;
+        }
+
+        if (ch == ERR) {
+            if (feof(stdin) || ferror(stdin) || input_gave_up()) {
+                secure_wipe(buffer, size);
+                curs_set(0);
+                return 0;
+            }
+            continue;
+        }
+        getch_err_streak = 0;
 
         if (ch == '\n' || ch == KEY_ENTER) {
             if (used >= min_len)
@@ -847,23 +1113,85 @@ static int read_input(const char *title, const char *label, char *buffer,
         }
 
         if (ch == 27) {
+            utf8_need = 0;
+            pending_len = 0;
             secure_wipe(buffer, size);
             curs_set(0);
             return 0;
         }
 
         if (ch == KEY_BACKSPACE || ch == 127 || ch == 8) {
+            utf8_need = 0;
+            pending_len = 0;
             if (used > 0) {
-                used--;
+                /* Remove one whole character (all its UTF-8 bytes). */
+                while (used > 0 &&
+                       ((unsigned char)buffer[used - 1] & 0xC0) == 0x80)
+                    used--;
+                if (used > 0)
+                    used--;
                 buffer[used] = '\0';
             }
             continue;
         }
 
-        if (secret ? (ch >= '0' && ch <= '9') : (ch >= 32 && ch < 127)) {
+        if (secret) {
+            if (ch >= '0' && ch <= '9' && used < max_len) {
+                buffer[used++] = (char)ch;
+                buffer[used] = '\0';
+            }
+            continue;
+        }
+
+        if (ch < 32 || ch == 127 || ch >= 256)
+            continue;
+
+        if (ch < 128 && utf8_need == 0) {
             if (used < max_len) {
                 buffer[used++] = (char)ch;
                 buffer[used] = '\0';
+            }
+            continue;
+        }
+
+        {
+            unsigned char uc = (unsigned char)ch;
+            int retry = 1;
+
+            while (retry) {
+                retry = 0;
+
+                if (utf8_need == 0) {
+                    int len = utf8_seq_len(uc);
+
+                    if (len == 0)
+                        break; /* invalid lead byte: drop it */
+                    pending[0] = uc;
+                    pending_len = 1;
+                    utf8_need = len - 1;
+                    utf8_cp = uc & (len == 2 ? 0x1Fu : len == 3 ? 0x0Fu : 0x07u);
+                } else if ((uc & 0xC0) == 0x80) {
+                    pending[pending_len++] = uc;
+                    utf8_cp = (utf8_cp << 6) | (unsigned int)(uc & 0x3F);
+                    utf8_need--;
+
+                    if (utf8_need == 0) {
+                        if (utf8_cp_valid(utf8_cp, pending_len) &&
+                            used + (size_t)pending_len <= max_len) {
+                            memcpy(buffer + used, pending,
+                                   (size_t)pending_len);
+                            used += (size_t)pending_len;
+                            buffer[used] = '\0';
+                        }
+                        pending_len = 0;
+                    }
+                } else {
+                    /* Not a continuation: drop the partial sequence
+                       and reprocess this byte as a new lead byte. */
+                    utf8_need = 0;
+                    pending_len = 0;
+                    retry = 1;
+                }
             }
         }
     }
@@ -885,8 +1213,9 @@ static int read_field(const char *label, char *buffer, size_t size)
         return 0;
     }
 
-    /* Leave room on the right so the typed text never wraps. */
-    return read_input("INPUT", label, buffer, size, 0, 0, (size_t)(cols - 9));
+    /* No terminal-width cap: read_input scrolls the field instead. */
+    (void)cols;
+    return read_input("INPUT", label, buffer, size, 0, 0, size - 1);
 }
 
 
@@ -933,6 +1262,18 @@ static int menu(const char *title, const char *items[], int count)
             refresh();
 
             int key = getch();
+
+            if (g_interrupted) {
+                g_interrupted = 0;
+                return MENU_CANCEL;
+            }
+
+            if (key == ERR) {
+                if (feof(stdin) || ferror(stdin) || input_gave_up())
+                    return MENU_CANCEL;
+                continue;
+            }
+            getch_err_streak = 0;
 
             if (key == 27 || key == 'q' || key == 'Q')
                 return MENU_CANCEL;
@@ -999,6 +1340,18 @@ static int menu(const char *title, const char *items[], int count)
 
         int key = getch();
 
+        if (g_interrupted) {
+            g_interrupted = 0;
+            return MENU_CANCEL;
+        }
+
+        if (key == ERR) {
+            if (feof(stdin) || ferror(stdin) || input_gave_up())
+                return MENU_CANCEL;
+            continue;
+        }
+        getch_err_streak = 0;
+
         switch (key) {
         case KEY_UP:
             selected = (selected + count - 1) % count;
@@ -1050,9 +1403,21 @@ static int wait_for_child(pid_t pid)
 
 
 
+static int terminate_child(pid_t pid, int pipefd, int result)
+{
+    kill(pid, SIGKILL);
+    close(pipefd);
+    (void)wait_for_child(pid);
+    return result;
+}
+
 /* Runs argv with stdin on /dev/null and stdout+stderr captured into output.
-   Returns the exit status, or -1 if the child was killed by a signal. */
-static int capture_command(const char *const argv[], char *output, size_t output_size)
+   Returns the exit status, -1 if the child was killed by a signal,
+   -2 if cancelled by the user (ESC/q/Ctrl-C), or -3 on timeout.
+   timeout_sec <= 0 means no timeout. While the child runs, ESC, q or
+   Ctrl-C on the terminal cancels it. */
+static int capture_command(const char *const argv[], char *output,
+                           size_t output_size, int timeout_sec)
 {
     int pipefd[2];
     size_t used = 0;
@@ -1062,6 +1427,7 @@ static int capture_command(const char *const argv[], char *output, size_t output
         return -1;
 
     output[0] = '\0';
+    g_interrupted = 0;
 
     if (pipe(pipefd) != 0)
         return -1;
@@ -1100,26 +1466,87 @@ static int capture_command(const char *const argv[], char *output, size_t output
 
     close(pipefd[1]);
 
-    while (1) {
-        char buffer[4096];
-        ssize_t n = read(pipefd[0], buffer, sizeof(buffer));
+    {
+        struct timespec start;
 
-        if (n < 0) {
-            if (errno == EINTR)
+        clock_gettime(CLOCK_MONOTONIC, &start);
+
+        while (1) {
+            struct pollfd fds[2];
+            struct timespec now;
+            long elapsed_ms;
+            int nfds = 1;
+            int stdin_poll = isatty(STDIN_FILENO);
+            int pr;
+
+            fds[0].fd = pipefd[0];
+            fds[0].events = POLLIN;
+            fds[0].revents = 0;
+            if (stdin_poll) {
+                fds[1].fd = STDIN_FILENO;
+                fds[1].events = POLLIN;
+                fds[1].revents = 0;
+                nfds = 2;
+            }
+
+            pr = poll(fds, (nfds_t)nfds, 100);
+
+            if (g_interrupted) {
+                g_interrupted = 0;
+                return terminate_child(pid, pipefd[0], -2);
+            }
+
+            if (pr < 0) {
+                if (errno == EINTR)
+                    continue;
+                break;
+            }
+
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            elapsed_ms = (long)(now.tv_sec - start.tv_sec) * 1000L +
+                         (now.tv_nsec - start.tv_nsec) / 1000000L;
+
+            if (timeout_sec > 0 && elapsed_ms >= (long)timeout_sec * 1000L)
+                return terminate_child(pid, pipefd[0], -3);
+
+            if (stdin_poll && nfds > 1 && (fds[1].revents & POLLIN)) {
+                char kc;
+                ssize_t kn = read(STDIN_FILENO, &kc, 1);
+
+                if (kn == 1 && (kc == 27 || kc == 'q' || kc == 'Q'))
+                    return terminate_child(pid, pipefd[0], -2);
+                /* Any other key typed while busy is discarded. */
+            }
+
+            if (pr == 0)
                 continue;
-            break;
-        }
 
-        if (n == 0)
-            break;
+            if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+                char buffer[4096];
+                ssize_t n = read(pipefd[0], buffer, sizeof(buffer));
 
-        if ((size_t)n > output_size - used - 1)
-            n = (ssize_t)(output_size - used - 1);
+                if (n < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    break;
+                }
 
-        if (n > 0) {
-            memcpy(output + used, buffer, (size_t)n);
-            used += (size_t)n;
-            output[used] = '\0';
+                if (n == 0)
+                    break;
+
+                if ((size_t)n > output_size - used - 1)
+                    n = (ssize_t)(output_size - used - 1);
+
+                if (n > 0) {
+                    memcpy(output + used, buffer, (size_t)n);
+                    used += (size_t)n;
+                    output[used] = '\0';
+                }
+                continue;
+            }
+
+            if (fds[0].revents)
+                break;
         }
     }
 
@@ -1140,19 +1567,30 @@ static int have_command(const char *command)
     if (!copy)
         return 0;
 
-    char *save = NULL;
-    char *token = strtok_r(copy, ":", &save);
+    /* Split PATH by hand: strtok_r would silently skip empty elements,
+       but an empty element means the current directory (as in execvp). */
+    char *cursor = copy;
 
-    while (token) {
+    while (1) {
+        char *colon = strchr(cursor, ':');
+        const char *dir;
         char candidate[PATH_SIZE];
-        int n = snprintf(candidate, sizeof(candidate), "%s/%s", token, command);
+        int n;
+
+        if (colon)
+            *colon = '\0';
+        dir = cursor[0] ? cursor : ".";
+
+        n = snprintf(candidate, sizeof(candidate), "%s/%s", dir, command);
 
         if (n >= 0 && (size_t)n < sizeof(candidate) && access(candidate, X_OK) == 0) {
             free(copy);
             return 1;
         }
 
-        token = strtok_r(NULL, ":", &save);
+        if (!colon)
+            break;
+        cursor = colon + 1;
     }
 
     free(copy);
@@ -1172,14 +1610,38 @@ static int contains_nocase(const char *haystack, const char *needle)
     return 0;
 }
 
-/* adb reports most failures as text, sometimes with exit status 0. */
+/* adb reports most failures as text, sometimes with exit status 0.
+   This list alone is not proof of failure OR success: see
+   output_succeeded(), which also requires the operation's own
+   success wording so an unrecognized failure text (e.g. a bare
+   "Permission denied") cannot pass for success. */
 static int output_failed(const char *out)
 {
     return contains_nocase(out, "fail")
         || contains_nocase(out, "error")
         || contains_nocase(out, "cannot")
         || contains_nocase(out, "unable")
-        || contains_nocase(out, "no such");
+        || contains_nocase(out, "no such")
+        || contains_nocase(out, "denied")
+        || contains_nocase(out, "refused")
+        || contains_nocase(out, "permission")
+        || contains_nocase(out, "rejected")
+        || contains_nocase(out, "timed out")
+        || contains_nocase(out, "timeout")
+        || contains_nocase(out, "not found")
+        || contains_nocase(out, "invalid")
+        || contains_nocase(out, "closed");
+}
+
+/* True only when no failure wording appears and, if phrase is given,
+   the wording that marks this operation having actually worked does
+   (adb pair -> "paired", connect -> "connected to", install ->
+   "success", disconnect -> "disconnected"). */
+static int output_succeeded(const char *out, const char *phrase)
+{
+    if (output_failed(out))
+        return 0;
+    return !phrase || contains_nocase(out, phrase);
 }
 
 /* First line of adb output that is not a "* daemon ..." notice. */
@@ -1219,29 +1681,71 @@ static void busy(const char *text)
     if (rows > 8)
         centered(rows / 2, text, CP_ACCENT);
 
+    if (rows > 10)
+        centered(rows / 2 + 1, "Press ESC to cancel", CP_MUTED);
+
     refresh();
 }
 
-static int adb_run(const char *const argv[], const char *busy_text)
+static int adb_run(const char *const argv[], const char *busy_text,
+                   int timeout_sec)
 {
     busy(busy_text);
-    return capture_command(argv, adb_output, sizeof(adb_output));
+    return capture_command(argv, adb_output, sizeof(adb_output), timeout_sec);
 }
 
 static void report_adb_result(const char *ok_title, const char *fail_title,
-                              int rc, const char *success_text)
+                              int rc, const char *success_phrase,
+                              const char *success_text)
 {
-    char line[300];
+    char line[1024];
 
-    if (rc == 0 && !output_failed(adb_output)) {
+    if (rc == 0 && output_succeeded(adb_output, success_phrase)) {
         message_page(ok_title, success_text);
         return;
     }
 
-    summary_line(adb_output, line, sizeof(line));
+    /* Join the first few non-daemon lines: adb failures are often
+       multi-line, and message_page wraps long text. */
+    line[0] = '\0';
 
-    if (line[0] == '\0')
-        snprintf(line, sizeof(line), "ADB exited with status %d.", rc);
+    if (rc == -2) {
+        snprintf(line, sizeof(line), "Cancelled.");
+    } else if (rc == -3) {
+        snprintf(line, sizeof(line), "Timed out. Try again.");
+    } else {
+        const char *p = adb_output;
+        int lines_used = 0;
+
+        while (*p && lines_used < 4) {
+            const char *end = strchr(p, '\n');
+            size_t len = end ? (size_t)(end - p) : strlen(p);
+            size_t cur = strlen(line);
+
+            if (len > 0 && p[0] != '*') {
+                size_t room;
+                size_t n;
+
+                if (cur > 0 && cur + 1 < sizeof(line)) {
+                    line[cur++] = ' ';
+                    line[cur] = '\0';
+                }
+
+                room = sizeof(line) - 1 - cur;
+                n = len < room ? len : room;
+                while (n > 0 && p[n - 1] == '\r')
+                    n--;
+                memcpy(line + cur, p, n);
+                line[cur + n] = '\0';
+                lines_used++;
+            }
+
+            p = end ? end + 1 : p + len;
+        }
+
+        if (line[0] == '\0')
+            snprintf(line, sizeof(line), "ADB exited with status %d.", rc);
+    }
 
     message_page(fail_title, line);
 }
@@ -1262,7 +1766,7 @@ static int adb_ready(void)
         return 0;
     }
 
-    rc = capture_command(args, adb_output, sizeof(adb_output));
+    rc = capture_command(args, adb_output, sizeof(adb_output), 15);
 
     if (rc == 0 && !output_failed(adb_output)) {
         adb_usable = 1;
@@ -1273,6 +1777,10 @@ static int adb_ready(void)
         char line[256];
 
         summary_line(adb_output, line, sizeof(line));
+        if (rc == -2)
+            snprintf(line, sizeof(line), "cancelled by user");
+        else if (rc == -3)
+            snprintf(line, sizeof(line), "timed out");
         snprintf(adb_problem, sizeof(adb_problem), "ADB did not start (status %d)%s%s",
                  rc, line[0] ? ": " : "", line);
     }
@@ -1299,13 +1807,17 @@ static int adb_refresh(void)
     char *line;
     int rc;
 
-    rc = capture_command(args, adb_output, sizeof(adb_output));
+    rc = capture_command(args, adb_output, sizeof(adb_output), 30);
     adb_device_count = 0;
 
     if (rc != 0 || output_failed(adb_output)) {
         char line_text[256];
 
         summary_line(adb_output, line_text, sizeof(line_text));
+        if (rc == -2)
+            snprintf(line_text, sizeof(line_text), "cancelled by user");
+        else if (rc == -3)
+            snprintf(line_text, sizeof(line_text), "timed out");
         snprintf(adb_problem, sizeof(adb_problem), "adb devices failed (status %d)%s%s",
                  rc, line_text[0] ? ": " : "", line_text);
         return -1;
@@ -1441,12 +1953,12 @@ static void pair_device(void)
     args[3] = code;
     args[4] = NULL;
 
-    rc = adb_run(args, "Pairing...");
+    rc = adb_run(args, "Pairing...", 60);
 
     /* The code only needs to live until adb has read it. */
     secure_wipe(code, sizeof(code));
 
-    if (rc == 0 && !output_failed(adb_output)) {
+    if (rc == 0 && output_succeeded(adb_output, "paired")) {
         if (save_device(name, host) == 0)
             message_page("DEVICE PAIRED", "Paired and saved.");
         else
@@ -1454,7 +1966,7 @@ static void pair_device(void)
         return;
     }
 
-    report_adb_result("PAIRED", "PAIRING FAILED", rc, "Paired.");
+    report_adb_result("PAIRED", "PAIRING FAILED", rc, "paired", "Paired.");
 }
 
 
@@ -1473,7 +1985,9 @@ static void connect_saved_device(int index)
     d = devices[index];
     found = find_adb_device(d.host);
 
-    if (found >= 0) {
+    /* Only an actually-connected device disconnects; an offline or
+       unauthorized leftover entry falls through to reconnect. */
+    if (found >= 0 && strcmp(adb_devices[found].state, "device") == 0) {
         if (!confirm_disconnect(d.name))
             return;
 
@@ -1482,8 +1996,9 @@ static void connect_saved_device(int index)
         args[2] = adb_devices[found].serial;
         args[3] = NULL;
 
-        rc = adb_run(args, "Disconnecting...");
-        report_adb_result("DISCONNECTED", "DISCONNECT FAILED", rc, "Device disconnected.");
+        rc = adb_run(args, "Disconnecting...", 30);
+        report_adb_result("DISCONNECTED", "DISCONNECT FAILED", rc,
+                          "disconnected", "Device disconnected.");
         return;
     }
 
@@ -1504,8 +2019,8 @@ static void connect_saved_device(int index)
     args[2] = address;
     args[3] = NULL;
 
-    rc = adb_run(args, "Connecting...");
-    report_adb_result("CONNECTED", "CONNECTION FAILED", rc,
+    rc = adb_run(args, "Connecting...", 30);
+    report_adb_result("CONNECTED", "CONNECTION FAILED", rc, "connected to",
                       "Connected. Use the device list to confirm.");
 }
 
@@ -1513,6 +2028,7 @@ static void connect_saved_device(int index)
 static void saved_device_list(void)
 {
     int first = 1;
+    int adb_warned = 0;
 
     while (1) {
         char labels[MAX_DEVICES][INPUT_SIZE + 96];
@@ -1536,9 +2052,14 @@ static void saved_device_list(void)
             return;
         }
 
-        if (adb_refresh() != 0) {
+        /* A broken adb must not lock the user out of this screen:
+           warn once, then still show the list (all CONNECT) so
+           devices can be removed while adb is unavailable. */
+        int adb_ok = (adb_refresh() == 0);
+
+        if (!adb_ok && !adb_warned) {
             message_page("ADB ERROR", adb_problem);
-            return;
+            adb_warned = 1;
         }
 
         for (int i = 0; i < device_count; i++) {
@@ -1549,7 +2070,7 @@ static void saved_device_list(void)
             else if (strcmp(adb_devices[idx].state, "device") == 0)
                 snprintf(labels[i], sizeof(labels[i]), "%s: DISCONNECT", devices[i].name);
             else
-                snprintf(labels[i], sizeof(labels[i]), "%s: %s - select to disconnect",
+                snprintf(labels[i], sizeof(labels[i]), "%s: %s - select to reconnect",
                          devices[i].name, adb_devices[idx].state);
 
             items[i] = labels[i];
@@ -1564,11 +2085,15 @@ static void saved_device_list(void)
             return;
 
         if (selected == device_count) {
+            char remove_labels[MAX_DEVICES][INPUT_SIZE + 96];
             const char *remove_items[MAX_DEVICES + 1];
             int target;
 
-            for (int i = 0; i < device_count; i++)
-                remove_items[i] = devices[i].name;
+            for (int i = 0; i < device_count; i++) {
+                snprintf(remove_labels[i], sizeof(remove_labels[i]),
+                         "%s (%s)", devices[i].name, devices[i].host);
+                remove_items[i] = remove_labels[i];
+            }
 
             remove_items[device_count] = "Cancel";
 
@@ -1588,6 +2113,11 @@ static void saved_device_list(void)
                 }
             }
 
+            continue;
+        }
+
+        if (!adb_ok) {
+            message_page("ADB ERROR", adb_problem);
             continue;
         }
 
@@ -1689,8 +2219,9 @@ static void install_apk(const char *apk_path)
     args[5] = path_copy;
     args[6] = NULL;
 
-    rc = adb_run(args, "Installing...");
-    report_adb_result("INSTALLED", "INSTALL FAILED", rc, "Installed successfully.");
+    rc = adb_run(args, "Installing...", 600);
+    report_adb_result("INSTALLED", "INSTALL FAILED", rc, "success",
+                      "Installed successfully.");
 }
 
 /* ---------------------------------------------------------
@@ -2033,6 +2564,18 @@ static void file_manager(void)
 
         int key = getch();
 
+        if (g_interrupted) {
+            g_interrupted = 0;
+            return;
+        }
+
+        if (key == ERR) {
+            if (feof(stdin) || ferror(stdin) || input_gave_up())
+                return;
+            continue;
+        }
+        getch_err_streak = 0;
+
         switch (key) {
         case KEY_UP:
             if (selected > 0)
@@ -2128,15 +2671,23 @@ static void file_manager(void)
             if (read_field("Path (e.g. /storage/emulated/0/Download, ~ = home):",
                            input, sizeof(input)) && input[0]) {
                 char target[PATH_SIZE];
+                int bad_tilde = 0;
 
-                if (input[0] == '~') {
+                if (input[0] == '~' &&
+                    (input[1] == '\0' || input[1] == '/')) {
                     snprintf(target, sizeof(target), "%s", home_dir);
                     strncat(target, input + 1, sizeof(target) - strlen(target) - 1);
+                } else if (input[0] == '~') {
+                    bad_tilde = 1;
+                    target[0] = '\0';
                 } else {
                     snprintf(target, sizeof(target), "%s", input);
                 }
 
-                if (target[0] != '/')
+                if (bad_tilde)
+                    message_page("INVALID PATH",
+                                 "Only ~ on its own (or ~/...) means home.");
+                else if (target[0] != '/')
                     message_page("INVALID PATH", "Enter an absolute path.");
                 else
                     open_or_warn(path, sizeof(path), target, NULL,
@@ -2199,18 +2750,37 @@ static const char *repo_clone_url(void)
 
 static int copy_file(const char *from, const char *to, mode_t mode)
 {
-    FILE *in = fopen(from, "rb");
+    FILE *in;
     FILE *out;
     char buffer[8192];
     size_t n;
     int ok = 1;
+    int infd;
+    int outfd;
 
-    if (!in)
+    /* O_NOFOLLOW on both ends: a pre-planted symlink at either path
+       must fail instead of being written through to its target. */
+    infd = open(from, O_RDONLY | O_NOFOLLOW);
+    if (infd < 0)
         return -1;
 
-    out = fopen(to, "wb");
+    in = fdopen(infd, "rb");
+    if (!in) {
+        close(infd);
+        return -1;
+    }
+
+    outfd = open(to, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, mode);
+
+    if (outfd < 0) {
+        fclose(in);
+        return -1;
+    }
+
+    out = fdopen(outfd, "wb");
 
     if (!out) {
+        close(outfd);
         fclose(in);
         return -1;
     }
@@ -2307,10 +2877,25 @@ static void reinstall_from_repo(void)
         return;
     }
 
-    if (!confirm_action("Reinstall CLI-INS from the official repository? "
-                        "Your theme and saved devices are kept.",
-                        "Yes, reinstall"))
-        return;
+    {
+        const char *override = getenv("CLI_INS_REPO_URL");
+        int proceed;
+
+        if (override && *override)
+            proceed = confirm_action(
+                "CLI_INS_REPO_URL is set, so the source will NOT be the "
+                "official repository. Whatever it points at gets compiled "
+                "and installed. Build it anyway?",
+                "Yes, build it");
+        else
+            proceed = confirm_action(
+                "Reinstall CLI-INS from the official repository? "
+                "Your theme and saved devices are kept.",
+                "Yes, reinstall");
+
+        if (!proceed)
+            return;
+    }
 
     if (snprintf(cache, sizeof(cache), "%s/.cache", home_dir) >= (int)sizeof(cache)
         || snprintf(root, sizeof(root), "%s/.cache/cli-ins", home_dir) >= (int)sizeof(root)
@@ -2331,7 +2916,7 @@ static void reinstall_from_repo(void)
     rm_args[2] = staging;
     rm_args[3] = NULL;
     busy("Preparing...");
-    capture_command(rm_args, adb_output, sizeof(adb_output));
+    capture_command(rm_args, adb_output, sizeof(adb_output), 60);
 
     /* Stall detection instead of a fixed timeout: git gives up if the
        transfer drops below 1 KB/s for 30 seconds. */
@@ -2348,16 +2933,20 @@ static void reinstall_from_repo(void)
     clone_args[10] = NULL;
 
     busy("Cloning the repository...");
-    rc = capture_command(clone_args, adb_output, sizeof(adb_output));
+    rc = capture_command(clone_args, adb_output, sizeof(adb_output), 900);
 
     if (rc != 0 || stat(source, &st) != 0 || !S_ISREG(st.st_mode)) {
         char line[260];
 
         summary_line(adb_output, line, sizeof(line));
+        if (rc == -2)
+            snprintf(line, sizeof(line), "cancelled by user");
+        else if (rc == -3)
+            snprintf(line, sizeof(line), "timed out");
         snprintf(message, sizeof(message), "Clone failed%s%s", line[0] ? ": " : ".", line);
         message_page("UPDATE FAILED", message);
         rm_args[2] = staging;
-        capture_command(rm_args, adb_output, sizeof(adb_output));
+        capture_command(rm_args, adb_output, sizeof(adb_output), 60);
         return;
     }
 
@@ -2373,30 +2962,48 @@ static void reinstall_from_repo(void)
     cc_args[9] = NULL;
 
     busy("Building...");
-    rc = capture_command(cc_args, adb_output, sizeof(adb_output));
+    rc = capture_command(cc_args, adb_output, sizeof(adb_output), 300);
 
     if (rc != 0) {
         char line[260];
 
         summary_line(adb_output, line, sizeof(line));
+        if (rc == -2)
+            snprintf(line, sizeof(line), "cancelled by user");
+        else if (rc == -3)
+            snprintf(line, sizeof(line), "timed out");
         snprintf(message, sizeof(message), "Build failed%s%s", line[0] ? ": " : ".", line);
         message_page("UPDATE FAILED", message);
         rm_args[2] = staging;
-        capture_command(rm_args, adb_output, sizeof(adb_output));
+        capture_command(rm_args, adb_output, sizeof(adb_output), 60);
         return;
     }
 
     busy("Installing...");
 
     if (replace_running_program(built) != 0) {
+        /* Keep the new binary, but move it out of the staging clone so
+           the rest of the staging tree can still be cleaned up. */
+        char kept[PATH_SIZE];
+        const char *shown_path = built;
+
+        if (snprintf(kept, sizeof(kept), "%s/cli-ins-new-build", root) <
+                (int)sizeof(kept) &&
+            rename(built, kept) == 0) {
+            shown_path = kept;
+            rm_args[2] = staging;
+            capture_command(rm_args, adb_output, sizeof(adb_output), 60);
+        }
+
         snprintf(message, sizeof(message),
-                 "Could not replace this copy. The new build is at %s", built);
+                 "Could not replace this copy. The new build is at %s",
+                 shown_path);
         message_page("REPLACE FAILED", message);
         return;
     }
 
     rm_args[2] = staging;
-    capture_command(rm_args, adb_output, sizeof(adb_output));
+    capture_command(rm_args, adb_output, sizeof(adb_output), 60);
 
     message_page("UPDATED", "Reinstalled from the official repository. Reopen CLI-INS to use it.");
 }
@@ -2432,6 +3039,19 @@ int main(void)
     load_phonebook();
 
     setenv("ESCDELAY", "25", 0);
+
+    /* No SA_RESTART: blocking reads/getch must wake up so the loops
+       can notice g_interrupted and cancel instead of dying. */
+    {
+        struct sigaction sa;
+
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = handle_interrupt_signal;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+    }
 
     initscr();
     cbreak();

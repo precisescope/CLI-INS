@@ -76,7 +76,7 @@ Things to know
 - Pairing codes are temporarily passed to ADB as command-line arguments.
 - Device names, IP addresses and themes are stored in "~/.config/cli-ins/".
 - Update files are stored in "~/.cache/cli-ins/".
-- The updater builds the latest code from the main branch. No precompiled binaries are downloaded.
+- The updater builds the latest code from the repository's default branch. No precompiled binaries are downloaded.
 - The updater does not perform signature verification.
 
 License
