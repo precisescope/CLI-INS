@@ -16,6 +16,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <wchar.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1025,6 +1026,41 @@ static int utf8_cp_valid(unsigned int cp, int len)
     return 1;
 }
 
+/* Decode one character at s. Returns its byte length, or 0 if the
+   bytes are not a valid sequence. */
+static int utf8_decode(const unsigned char *s, size_t avail, unsigned int *cp)
+{
+    int len;
+    int i;
+
+    if (avail == 0)
+        return 0;
+    if (s[0] < 0x80) {
+        *cp = s[0];
+        return 1;
+    }
+
+    len = utf8_seq_len(s[0]);
+    if (len == 0 || (size_t)len > avail)
+        return 0;
+
+    *cp = s[0] & (len == 2 ? 0x1Fu : len == 3 ? 0x0Fu : 0x07u);
+    for (i = 1; i < len; i++) {
+        if ((s[i] & 0xC0) != 0x80)
+            return 0;
+        *cp = (*cp << 6) | (unsigned int)(s[i] & 0x3F);
+    }
+
+    return utf8_cp_valid(*cp, len) ? len : 0;
+}
+
+static int char_display_width(unsigned int cp)
+{
+    int w = wcwidth((wchar_t)cp);
+
+    return w < 0 ? 1 : w;
+}
+
 /* Shared text entry. Enter accepts once min_len characters are typed,
    Backspace deletes, and Escape cancels: it returns 0 and clears the buffer.
    Secret entry shows '*' per character and accepts digits only.
@@ -1067,23 +1103,54 @@ static int read_input(const char *title, const char *label, char *buffer,
         }
 
         if (rows > 10 && field_width > 0) {
-            size_t visible = used < (size_t)field_width
-                                 ? used
-                                 : (size_t)field_width;
-            size_t start = used - visible;
+            /* Pick the visible tail by display columns, walking whole
+               characters backwards from the end. A byte-based window
+               can start mid-character (lone continuation byte). */
+            size_t vis_start = used;
+            int vis_cols = 0;
+
+            if (secret) {
+                size_t visible = used < (size_t)field_width
+                                     ? used
+                                     : (size_t)field_width;
+
+                vis_start = used - visible;
+                vis_cols = (int)visible; /* digits are 1 column each */
+            } else {
+                while (vis_start > 0) {
+                    size_t prev = vis_start - 1;
+                    unsigned int cp;
+                    int clen;
+                    int cw;
+
+                    while (prev > 0 &&
+                           ((unsigned char)buffer[prev] & 0xC0) == 0x80)
+                        prev--;
+
+                    clen = utf8_decode((const unsigned char *)buffer + prev,
+                                       vis_start - prev, &cp);
+                    cw = clen > 0 ? char_display_width(cp) : 1;
+
+                    if (vis_cols + cw > field_width)
+                        break;
+                    vis_cols += cw;
+                    vis_start = prev;
+                }
+            }
 
             color_on(CP_INPUT);
             mvaddstr(10, 4, "> ");
             color_off(CP_INPUT);
 
             if (secret) {
-                for (size_t i = 0; i < visible; i++)
+                for (size_t i = 0; i < used - vis_start; i++)
                     mvaddch(10, 6 + (int)i, '*');
             } else {
-                mvaddnstr(10, 6, buffer + start, (int)visible);
+                mvaddnstr(10, 6, buffer + vis_start,
+                          (int)(used - vis_start));
             }
 
-            move(10, 6 + (int)visible);
+            move(10, 6 + vis_cols);
         }
 
         refresh();
@@ -1499,7 +1566,10 @@ static int capture_command(const char *const argv[], char *output,
             if (pr < 0) {
                 if (errno == EINTR)
                     continue;
-                break;
+                /* Do not fall through to wait_for_child(): if the
+                   child is still running (and not writing), waiting
+                   here could stall indefinitely. */
+                return terminate_child(pid, pipefd[0], -1);
             }
 
             clock_gettime(CLOCK_MONOTONIC, &now);
@@ -1528,7 +1598,7 @@ static int capture_command(const char *const argv[], char *output,
                 if (n < 0) {
                     if (errno == EINTR)
                         continue;
-                    break;
+                    return terminate_child(pid, pipefd[0], -1);
                 }
 
                 if (n == 0)
@@ -1546,7 +1616,7 @@ static int capture_command(const char *const argv[], char *output,
             }
 
             if (fds[0].revents)
-                break;
+                return terminate_child(pid, pipefd[0], -1);
         }
     }
 
