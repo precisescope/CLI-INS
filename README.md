@@ -1,5 +1,7 @@
 # CLI-INS
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/precisescope/CLI-INS/blob/main/LICENSE)
+
 cli based apk installer for android :p
 basically a convinient apk installer for phones that has package manager blocked or crashing unexpectedly or just remotely installing a apk :P
 
@@ -81,6 +83,6 @@ Things to know
 
 License
 
-MIT License.
+CLI-INS is licensed under the MIT + NO CLAUDE License (MITNC-1.0). See [LICENSE](LICENSE) for details.
 
 Made by precisescope.
